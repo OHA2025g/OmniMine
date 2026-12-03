@@ -22,7 +22,7 @@ import csv
 import io
 import contextlib
 import time
-from collections import deque, Counter
+from collections import deque, Counter, defaultdict
 try:
     from emergentintegrations.llm.chat import LlmChat, UserMessage
 except Exception:  # package is optional in local dev
@@ -3680,6 +3680,211 @@ async def get_emotion_distribution(user: Dict = Depends(get_current_user)):
             emotion_counts[emotion] = emotion_counts.get(emotion, 0) + 1
     
     return [{"emotion": e, "count": c} for e, c in sorted(emotion_counts.items(), key=lambda x: x[1], reverse=True)]
+
+
+def _as_float(value):
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_bool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y", "promoted"}
+    return False
+
+
+def _feedback_timestamp(raw):
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    if isinstance(raw, str):
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return None
+
+
+def _sales_growth(recent_totals, baseline_totals, label_key, recent_days, baseline_days, threshold=50.0):
+    rows = []
+    for key in set(recent_totals) | set(baseline_totals):
+        recent = recent_totals.get(key, 0.0)
+        baseline = baseline_totals.get(key, 0.0)
+        if recent <= 0 or baseline <= 0:
+            continue
+        recent_rate = recent / max(recent_days, 1)
+        baseline_rate = baseline / max(baseline_days, 1)
+        growth = ((recent_rate - baseline_rate) / baseline_rate) * 100.0
+        if growth >= threshold:
+            rows.append({label_key: key, "growth_pct": round(growth, 1)})
+    rows.sort(key=lambda row: row["growth_pct"], reverse=True)
+    return rows[:20]
+
+
+@api_router.get("/analytics/risk-governance")
+async def get_risk_governance_kpis(
+    recent_days: int = 90,
+    history_days: int = 365,
+    user: Dict = Depends(get_current_user),
+):
+    """Sales-risk KPIs from feedback metadata (region, zone, product, price, sales, promotion)."""
+    recent_days = max(1, min(int(recent_days or 90), 3650))
+    history_days = max(recent_days, min(int(history_days or 365), 3650))
+    now = datetime.now(timezone.utc)
+    recent_start = now - timedelta(days=recent_days)
+    history_start = now - timedelta(days=history_days)
+    baseline_days = max(history_days - recent_days, 1)
+
+    docs = await db.feedbacks.find(
+        {"org_id": get_org_id(user), "created_at": {"$gte": history_start.isoformat()}},
+        {"_id": 0, "created_at": 1, "metadata": 1},
+    ).to_list(20000)
+
+    records = []
+    for fb in docs:
+        created = _feedback_timestamp(fb.get("created_at"))
+        if not created or created < history_start:
+            continue
+        meta = fb.get("metadata") if isinstance(fb.get("metadata"), dict) else {}
+        region = str(meta.get("region") or meta.get("region_name") or "").strip()
+        zone = str(meta.get("zone") or meta.get("zone_name") or "").strip()
+        region_zone = str(meta.get("region_zone") or "").strip() or " / ".join(part for part in (region, zone) if part)
+        product = str(meta.get("product") or meta.get("product_name") or "").strip()
+        division = str(meta.get("division_code") or meta.get("division") or "").strip()
+        sales = _as_float(
+            meta.get("sales")
+            if meta.get("sales") is not None
+            else meta.get("sales_amount")
+            if meta.get("sales_amount") is not None
+            else meta.get("amount")
+            if meta.get("amount") is not None
+            else meta.get("quantity")
+        )
+        price = _as_float(meta.get("price") if meta.get("price") is not None else meta.get("unit_price"))
+        promoted = None
+        if any(key in meta for key in ("promoted", "is_promoted", "promotion")):
+            promoted = _as_bool(meta.get("promoted", meta.get("is_promoted", meta.get("promotion"))))
+        if not any([region_zone, product, division, sales is not None, price is not None]):
+            continue
+        records.append({
+            "recent": created >= recent_start,
+            "month": created.strftime("%Y-%m"),
+            "region_zone": region_zone,
+            "product": product,
+            "zone": zone,
+            "division": division,
+            "sales": sales,
+            "price": price,
+            "promoted": promoted,
+        })
+
+    def totals(rows, key):
+        acc = {}
+        for row in rows:
+            label = row.get(key)
+            amount = row.get("sales")
+            if label and amount is not None:
+                acc[label] = acc.get(label, 0.0) + amount
+        return acc
+
+    recent_rows = [row for row in records if row["recent"]]
+    baseline_rows = [row for row in records if not row["recent"]]
+    region_zone_surge = _sales_growth(
+        totals(recent_rows, "region_zone"),
+        totals(baseline_rows, "region_zone"),
+        "region_zone",
+        recent_days,
+        baseline_days,
+    )
+    product_growth = _sales_growth(
+        totals(recent_rows, "product"),
+        totals(baseline_rows, "product"),
+        "product",
+        recent_days,
+        baseline_days,
+    )
+
+    promo_months = defaultdict(lambda: {"promoted": 0.0, "non_promoted": 0.0})
+    for row in records:
+        if row["sales"] is None or row["promoted"] is None:
+            continue
+        bucket = "promoted" if row["promoted"] else "non_promoted"
+        promo_months[row["month"]][bucket] += row["sales"]
+    promo_trend = [
+        {"month": month, "promoted": round(values["promoted"], 2), "non_promoted": round(values["non_promoted"], 2)}
+        for month, values in sorted(promo_months.items())
+    ]
+
+    price_groups = defaultdict(list)
+    for row in records:
+        if row["product"] and row["zone"] and row["price"] is not None:
+            price_groups[(row["product"], row["zone"])].append(row["price"])
+    price_outliers = []
+    for (product, zone), prices in price_groups.items():
+        if len(prices) < 3:
+            continue
+        mean = sum(prices) / len(prices)
+        variance = sum((price - mean) ** 2 for price in prices) / len(prices)
+        std = variance ** 0.5
+        if std == 0:
+            continue
+        for price in prices:
+            zscore = (price - mean) / std
+            if abs(zscore) >= 2:
+                price_outliers.append({
+                    "product": product,
+                    "zone": zone,
+                    "price": round(price, 2),
+                    "mean_price": round(mean, 2),
+                    "zscore": round(zscore, 2),
+                })
+    price_outliers.sort(key=lambda row: abs(row["zscore"]), reverse=True)
+    price_outliers = price_outliers[:30]
+
+    division_zone_totals = defaultdict(float)
+    for row in records:
+        if row["division"] and row["zone"] and row["sales"] is not None:
+            division_zone_totals[(row["division"], row["zone"])] += row["sales"]
+    division_zone_outliers = []
+    totals_list = list(division_zone_totals.values())
+    if len(totals_list) >= 3:
+        mean = sum(totals_list) / len(totals_list)
+        variance = sum((value - mean) ** 2 for value in totals_list) / len(totals_list)
+        std = variance ** 0.5
+        if std > 0:
+            for (division, zone), sales_total in division_zone_totals.items():
+                zscore = (sales_total - mean) / std
+                if abs(zscore) >= 2:
+                    division_zone_outliers.append({
+                        "division_code": division,
+                        "zone": f"{division} · {zone}",
+                        "sales_total": round(sales_total, 2),
+                        "zscore": round(zscore, 2),
+                    })
+    division_zone_outliers.sort(key=lambda row: row["sales_total"], reverse=True)
+
+    return {
+        "kpis": {
+            "high_growth_region_zone_count": len(region_zone_surge),
+            "high_growth_product_count": len(product_growth),
+            "price_variance_outlier_count": len(price_outliers),
+            "division_zone_outlier_count": len(division_zone_outliers),
+            "recent_records_used": len(recent_rows),
+        },
+        "region_zone_surge": region_zone_surge,
+        "product_growth": product_growth,
+        "promoted_vs_non_promoted_trend": promo_trend,
+        "price_variance_outliers": price_outliers,
+        "division_zone_sales_outliers": division_zone_outliers,
+    }
 
 # ============== DEMO DATA ==============
 @api_router.post("/demo/seed")

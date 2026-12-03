@@ -174,6 +174,13 @@ export const getEmotionDistribution = async () => {
   return response.data;
 };
 
+export const getRiskGovernanceKpis = async (recentDays = 90, historyDays = 365) => {
+  const response = await axios.get(`${API_URL}/analytics/risk-governance`, {
+    params: { recent_days: recentDays, history_days: historyDays },
+  });
+  return response.data;
+};
+
 // Demo Data
 export const seedDemoData = async () => {
   const response = await axios.post(`${API_URL}/demo/seed`);
